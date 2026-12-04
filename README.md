@@ -1,7 +1,7 @@
 <!-- readme-sync:repo:start -->
-# kitze-virtual-masonry
+# kitze\-virtual\-masonry
 
-Zero-dependency append-stable virtualized React masonry grid with interleaved slots and spatial keyboard navigation.
+Zero\-dependency append\-stable virtualized React masonry grid with interleaved slots and spatial keyboard navigation
 <!-- readme-sync:repo:end -->
 
 <!-- readme-sync:header:start -->
