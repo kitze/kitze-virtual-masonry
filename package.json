@@ -1,0 +1,72 @@
+{
+  "name": "@kitze/virtual-masonry",
+  "version": "0.1.0",
+  "description": "Zero-dependency append-stable virtualized React masonry grid with interleaved slots and spatial keyboard navigation",
+  "type": "module",
+  "sideEffects": false,
+  "license": "MIT",
+  "author": "Kitze",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kitze/kitze-virtual-masonry.git"
+  },
+  "homepage": "https://github.com/kitze/kitze-virtual-masonry#readme",
+  "bugs": {
+    "url": "https://github.com/kitze/kitze-virtual-masonry/issues"
+  },
+  "keywords": [
+    "react",
+    "masonry",
+    "virtualized",
+    "virtual-scroll",
+    "infinite-scroll",
+    "grid",
+    "keyboard-navigation",
+    "zero-dependency",
+    "typescript"
+  ],
+  "files": [
+    "dist"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./core": {
+      "types": "./dist/core/index.d.ts",
+      "import": "./dist/core/index.js"
+    },
+    "./react": {
+      "types": "./dist/react/index.d.ts",
+      "import": "./dist/react/index.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "react": ">=19",
+    "react-dom": ">=19"
+  },
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "prepublishOnly": "pnpm typecheck && pnpm test && pnpm build"
+  },
+  "devDependencies": {
+    "@testing-library/react": "^16.3.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "jsdom": "^26.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "tsup": "^8.4.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.9"
+  }
+}
