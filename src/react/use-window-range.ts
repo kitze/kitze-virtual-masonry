@@ -1,7 +1,10 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import type { RefObject } from "react";
+
+export const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 export type ElementOrRef<T extends HTMLElement = HTMLElement> =
   | T
@@ -50,23 +53,45 @@ export interface UseWindowRangeOptions {
 export const DEFAULT_OVERSCAN = 1.5;
 export const DEFAULT_INITIAL_RANGE: WindowRange = { start: 0, end: 2000 };
 
+export const isRefObject = <T extends HTMLElement>(
+  target: ElementOrRef<T>
+): target is RefObject<T | null> =>
+  Boolean(target && typeof target === "object" && "current" in target);
+
 export const resolveElement = <T extends HTMLElement>(
   target: ElementOrRef<T>
 ): T | null => {
   if (!target) {
     return null;
   }
-  if (typeof target === "object" && "current" in target) {
+  if (isRefObject(target)) {
     return target.current;
   }
   return target;
 };
 
-const findScrollParent = (element: HTMLElement): HTMLElement | null => {
+const isDocumentRootScroller = (node: HTMLElement): boolean => {
+  const doc = node.ownerDocument;
+  if (node === doc.scrollingElement || node === doc.documentElement) {
+    return true;
+  }
+  if (node === doc.body && typeof getComputedStyle === "function") {
+    const rootOverflowY = getComputedStyle(doc.documentElement).overflowY;
+    if (rootOverflowY !== "hidden" && rootOverflowY !== "clip") {
+      return true;
+    }
+  }
+  return false;
+};
+
+export const findScrollParent = (element: HTMLElement): HTMLElement | null => {
   if (typeof getComputedStyle !== "function") {
     return null;
   }
   for (let node = element.parentElement; node; node = node.parentElement) {
+    if (isDocumentRootScroller(node)) {
+      return null;
+    }
     const { overflowY } = getComputedStyle(node);
     if (
       overflowY === "auto" ||
@@ -111,35 +136,74 @@ export const useWindowRange = (
     () => normalized.initialRange ?? DEFAULT_INITIAL_RANGE
   );
 
-  useEffect(() => {
-    if (!enabled || typeof window === "undefined") {
-      return;
-    }
+  const elementIsRef = isRefObject(element);
+  const [trackedTarget, setTrackedTarget] = useState<HTMLElement | null>(null);
+  const [trackedContainer, setTrackedContainer] = useState<HTMLElement | null>(
+    null
+  );
 
-    const targetElement = resolveElement(element);
-    if (!targetElement) {
+  useIsomorphicLayoutEffect(() => {
+    const nextTarget = elementIsRef ? element.current : null;
+    setTrackedTarget((previous) =>
+      previous === nextTarget ? previous : nextTarget
+    );
+
+    const nextContainer =
+      scrollElement === undefined && containerRef !== undefined
+        ? containerRef.current
+        : null;
+    setTrackedContainer((previous) =>
+      previous === nextContainer ? previous : nextContainer
+    );
+  });
+
+  const targetElement = elementIsRef ? trackedTarget : (element ?? null);
+  const explicitContainer =
+    scrollElement !== undefined
+      ? scrollElement
+      : containerRef !== undefined
+        ? trackedContainer
+        : undefined;
+
+  useEffect(() => {
+    if (!enabled || typeof window === "undefined" || !targetElement) {
       return;
     }
 
     let container: HTMLElement | null = null;
-    if (scrollElement !== undefined) {
-      container = scrollElement;
-    } else if (containerRef !== undefined) {
-      container = containerRef.current;
+    if (explicitContainer !== undefined) {
+      container = explicitContainer;
     } else if (detectScrollParent) {
       container = findScrollParent(targetElement);
+    }
+
+    if (
+      container &&
+      (container === container.ownerDocument.documentElement ||
+        container === container.ownerDocument.scrollingElement)
+    ) {
+      container = null;
     }
 
     const scrollTarget: HTMLElement | Window = container ?? window;
     let frameId = 0;
 
     const measure = (force: boolean) => {
-      const viewportTop = container ? container.getBoundingClientRect().top : 0;
+      const viewportTop = container
+        ? container.getBoundingClientRect().top + container.clientTop
+        : 0;
       const viewportHeight = container
         ? container.clientHeight || container.getBoundingClientRect().height
         : window.innerHeight;
       const safeViewport = Math.max(0, viewportHeight);
-      const offset = targetElement.getBoundingClientRect().top - viewportTop;
+      const targetTop =
+        targetElement.getBoundingClientRect().top + targetElement.clientTop;
+      const offset =
+        container === targetElement
+          ? -targetElement.scrollTop
+          : targetTop - viewportTop;
+      const visibleStart = Math.max(0, -offset);
+      const visibleEnd = -offset + safeViewport;
       const start = Math.max(0, -offset - safeViewport * overscan);
       const end = -offset + safeViewport * (1 + overscan);
       const minDelta = force ? 0 : safeViewport * threshold;
@@ -150,6 +214,8 @@ export const useWindowRange = (
         }
         if (
           minDelta > 0 &&
+          previous.start <= visibleStart &&
+          previous.end >= visibleEnd &&
           Math.abs(previous.start - start) < minDelta &&
           Math.abs(previous.end - end) < minDelta
         ) {
@@ -191,13 +257,12 @@ export const useWindowRange = (
       }
     };
   }, [
-    element,
+    targetElement,
+    explicitContainer,
     overscan,
     threshold,
     detectScrollParent,
     enabled,
-    scrollElement,
-    containerRef,
   ]);
 
   return range;

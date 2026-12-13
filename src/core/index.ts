@@ -32,6 +32,7 @@ export type {
 
 export { interleaveSlots } from "./interleave";
 export type {
+  InjectedSlotResult,
   InterleaveSlotContext,
   InterleaveSlotsOptions,
   MasonryEntry,

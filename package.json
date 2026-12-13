@@ -1,6 +1,6 @@
 {
   "name": "@kitze/virtual-masonry",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-dependency append-stable virtualized React masonry grid with interleaved slots and spatial keyboard navigation",
   "type": "module",
   "sideEffects": false,

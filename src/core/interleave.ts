@@ -23,6 +23,12 @@ export interface InterleaveSlotContext {
   readonly columnCount: number;
 }
 
+export type InjectedSlotResult<S> =
+  | Exclude<S, readonly unknown[]>
+  | readonly S[]
+  | null
+  | undefined;
+
 export interface InterleaveSlotsOptions<T, S> {
   /** Ordered list of slots (sponsors, ads, promos, banners) to interleave. */
   slots?: readonly S[];
@@ -60,9 +66,7 @@ export interface InterleaveSlotsOptions<T, S> {
    * inject one or more slots (e.g. periodic placeholder or promo cards).
    * Return `null` or `undefined` to skip.
    */
-  injectSlot?: (
-    context: InterleaveSlotContext
-  ) => S | readonly S[] | null | undefined;
+  injectSlot?: (context: InterleaveSlotContext) => InjectedSlotResult<S>;
 }
 
 /**
@@ -134,7 +138,7 @@ export const interleaveSlots = <T, S = never>(
     });
   };
 
-  if (options.startAfter === 0 && spacing >= 1 && slots.length > 0 && items.length > 0) {
+  if (startAfter === 0 && spacing >= 1 && slots.length > 0 && items.length > 0) {
     emitManagedSlot();
   }
 

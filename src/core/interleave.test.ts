@@ -151,6 +151,26 @@ describe("interleaveSlots", () => {
       getSlotKey: (s) => s,
     });
     expect(offset.map((e) => e.key)).toEqual(["a", "s1", "b", "c", "d", "s2", "e", "f"]);
+
+    // Fractional / negative startAfter values normalize to 0 consistently
+    for (const rawStartAfter of [0.5, -1]) {
+      const normalizedLeading = interleaveSlots(["a", "b", "c", "d"], {
+        slots: ["s1", "s2", "s3"],
+        startAfter: rawStartAfter,
+        every: 2,
+        getItemKey: (x) => x,
+        getSlotKey: (s) => s,
+      });
+      expect(normalizedLeading.map((e) => e.key)).toEqual([
+        "s1",
+        "a",
+        "b",
+        "s2",
+        "c",
+        "d",
+        "s3",
+      ]);
+    }
   });
 
   it("deduplicates content items by key or by reference when dedupe is true", () => {
@@ -180,5 +200,26 @@ describe("interleaveSlots", () => {
       injectSlot: ({ itemCount }) => (itemCount === 1 ? ["p1", "p2"] : undefined),
     });
     expect(multi.map((e) => e.key)).toEqual(["a", "p1-0", "p2-1", "b"]);
+  });
+
+  it("supports array-valued slot payloads when wrapped as a batch and rejects ambiguous unwrapped arrays at compile time", () => {
+    const entries = interleaveSlots<string, readonly string[]>(["item"], {
+      getItemKey: (x) => x,
+      getSlotKey: (slot) => slot.join("+"),
+      injectSlot: () => [["red", "blue"]],
+    });
+
+    expect(entries).toHaveLength(2);
+    expect(entries[1]?.kind).toBe("slot");
+    if (entries[1]?.kind === "slot") {
+      expect(entries[1].slot).toEqual(["red", "blue"]);
+      expect(entries[1].key).toBe("red+blue");
+    }
+
+    // Compile-time check: unwrapped array-valued slot is rejected
+    interleaveSlots<string, readonly string[]>(["item"], {
+      // @ts-expect-error array-valued slots must be wrapped in an outer batch array
+      injectSlot: () => ["red", "blue"],
+    });
   });
 });

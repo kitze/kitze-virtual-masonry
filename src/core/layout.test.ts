@@ -228,6 +228,118 @@ describe("computeMasonryLayout (ported & extended)", () => {
     expect(layout2.itemCount).toBe(3);
   });
 
+  it("refreshes item references on prefix reuse without mutating previous layout", () => {
+    const page1 = [
+      { id: "1", title: "Old 1", height: 100 },
+      { id: "2", title: "Old 2", height: 150 },
+    ];
+    const layout1 = computeMasonryLayout(page1, {
+      columnCount: 2,
+      columnWidth: 200,
+      gap: 8,
+      getItemHeight: (item) => item.height,
+    });
+
+    // Same-length replacement with custom comparator
+    const updated1 = [
+      { id: "1", title: "Updated 1", height: 100 },
+      { id: "2", title: "Updated 2", height: 150 },
+    ];
+    const measureSameLen = vi.fn((item: { height: number }) => item.height);
+    const sameLenLayout = computeMasonryLayout(updated1, {
+      columnCount: 2,
+      columnWidth: 200,
+      gap: 8,
+      getItemHeight: measureSameLen,
+      previous: layout1,
+      isSameItem: (a, b) => a.id === b.id,
+    });
+
+    expect(measureSameLen).not.toHaveBeenCalled();
+    expect(sameLenLayout).not.toBe(layout1);
+    expect(sameLenLayout.columns[0]?.[0]?.item).toBe(updated1[0]);
+    expect(sameLenLayout.columns[1]?.[0]?.item).toBe(updated1[1]);
+    // Previous layout remains untouched
+    expect(layout1.columns[0]?.[0]?.item).toBe(page1[0]);
+    expect(layout1.columns[1]?.[0]?.item).toBe(page1[1]);
+
+    // Append with replaced prefix items
+    const appended = [
+      { id: "1", title: "Newest 1", height: 100 },
+      { id: "2", title: "Newest 2", height: 150 },
+      { id: "3", title: "Item 3", height: 80 },
+    ];
+    const measureAppend = vi.fn((item: { height: number }) => item.height);
+    const appendedLayout = computeMasonryLayout(appended, {
+      columnCount: 2,
+      columnWidth: 200,
+      gap: 8,
+      getItemHeight: measureAppend,
+      previous: layout1,
+      isSameItem: (a, b) => a.id === b.id,
+    });
+
+    expect(measureAppend).toHaveBeenCalledTimes(1);
+    expect(appendedLayout.columns[0]?.[0]?.item).toBe(appended[0]);
+    expect(appendedLayout.columns[1]?.[0]?.item).toBe(appended[1]);
+    expect(appendedLayout.columns[0]?.[1]?.item).toBe(appended[2]);
+    expect(layout1.columns[0]?.[0]?.item).toBe(page1[0]);
+  });
+
+  it("invalidates cached prefix when measurementKey changes and propagates it on append", () => {
+    const items = [
+      { id: "a", height: 100 },
+      { id: "b", height: 200 },
+      { id: "c", height: 100 },
+    ];
+
+    const first = computeMasonryLayout(items, {
+      columnCount: 2,
+      columnWidth: 200,
+      gap: 8,
+      measurementKey: "compact",
+      getItemHeight: (item) => item.height,
+    });
+    // col 0: a(100), c(100) -> 208; col 1: b(200)
+    expect(columnIds(first)).toEqual([["a", "c"], ["b"]]);
+    expect(first.measurementKey).toBe("compact");
+
+    // Matching measurementKey reuses layout with 0 calls
+    const reuseMeasure = vi.fn((item: { height: number }) => item.height);
+    const reused = computeMasonryLayout(items, {
+      columnCount: 2,
+      columnWidth: 200,
+      gap: 8,
+      measurementKey: "compact",
+      previous: first,
+      getItemHeight: reuseMeasure,
+    });
+    expect(reused).toBe(first);
+    expect(reuseMeasure).not.toHaveBeenCalled();
+
+    // Changed measurementKey recomputes even with identical item references,
+    // altering subsequent column assignments
+    const expanded = computeMasonryLayout(items, {
+      columnCount: 2,
+      columnWidth: 200,
+      gap: 8,
+      measurementKey: "expanded",
+      previous: first,
+      getItemHeight: (item) => (item.id === "a" ? 300 : item.height),
+    });
+    // Now a is 300 (> b's 200), so c moves to col 1!
+    expect(columnIds(expanded)).toEqual([["a"], ["b", "c"]]);
+    expect(expanded.measurementKey).toBe("expanded");
+
+    // appendMasonryLayout preserves measurementKey
+    const appended = appendMasonryLayout(
+      expanded,
+      [{ id: "d", height: 50 }],
+      (item) => item.height
+    );
+    expect(appended.measurementKey).toBe("expanded");
+  });
+
   it("appendMasonryLayout matches full layout and leaves previous immutable", () => {
     const page1 = [
       { id: "a", height: 300 },
@@ -445,6 +557,35 @@ describe("visibleSlice & getVisibleColumns binary search edge cases", () => {
     expect(allVisible).toHaveLength(3);
     for (let c = 0; c < 3; c += 1) {
       expect(allVisible[c]).toEqual(visibleSlice(layout.columns[c]!, 500, 1200));
+    }
+  });
+
+  it("handles overlapping caller-supplied spans sorted by top accurately", () => {
+    const overlapping = [
+      { id: "tall", top: 0, height: 100 },
+      { id: "tiny", top: 10, height: 1 },
+    ];
+    expect(visibleSlice(overlapping, 50, 60).map((x) => x.id)).toEqual(["tall"]);
+
+    // Randomized overlapping spans oracle
+    let seed = 99;
+    const nextRand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 0xffffffff;
+    };
+    const spans = Array.from({ length: 80 }, (_, id) => ({
+      id,
+      top: Math.floor(nextRand() * 1000),
+      height: Math.floor(nextRand() * 400),
+    })).sort((a, b) => a.top - b.top);
+
+    for (let trial = 0; trial < 100; trial += 1) {
+      const start = Math.floor(nextRand() * 1400) - 100;
+      const end = start + Math.floor(nextRand() * 300);
+      const expected = spans.filter(
+        (s) => s.top + s.height >= start && s.top <= end
+      );
+      expect(visibleSlice(spans, start, end)).toEqual(expected);
     }
   });
 });

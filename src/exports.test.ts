@@ -33,4 +33,45 @@ describe("package subpath exports", () => {
     expect(root.VirtualMasonry).toBe(react.VirtualMasonry);
     expect(root.useGridKeys).toBe(react.useGridKeys);
   });
+
+  it("preserves reference identity and directives across built dist entry points", async () => {
+    const fs = (await import(/* @vite-ignore */ "node:" + "fs")) as {
+      existsSync: (p: URL) => boolean;
+      readFileSync: (p: URL, enc: string) => string;
+    };
+
+    const distRootUrl = new URL("../dist/index.js", import.meta.url);
+    const distCoreUrl = new URL("../dist/core/index.js", import.meta.url);
+    const distReactUrl = new URL("../dist/react/index.js", import.meta.url);
+
+    if (
+      !fs.existsSync(distRootUrl) ||
+      !fs.existsSync(distCoreUrl) ||
+      !fs.existsSync(distReactUrl)
+    ) {
+      return;
+    }
+
+    const [distRoot, distCore, distReact] = await Promise.all([
+      import(/* @vite-ignore */ distRootUrl.href),
+      import(/* @vite-ignore */ distCoreUrl.href),
+      import(/* @vite-ignore */ distReactUrl.href),
+    ]);
+
+    expect(distRoot.computeMasonryLayout).toBe(distCore.computeMasonryLayout);
+    expect(distRoot.visibleSlice).toBe(distCore.visibleSlice);
+    expect(distRoot.interleaveSlots).toBe(distCore.interleaveSlots);
+    expect(distRoot.VirtualMasonry).toBe(distReact.VirtualMasonry);
+    expect(distRoot.useWindowRange).toBe(distReact.useWindowRange);
+    expect(distRoot.useGridKeys).toBe(distReact.useGridKeys);
+
+    const rootSource = fs.readFileSync(distRootUrl, "utf8");
+    const coreSource = fs.readFileSync(distCoreUrl, "utf8");
+    const reactSource = fs.readFileSync(distReactUrl, "utf8");
+
+    expect(rootSource.startsWith('"use client";')).toBe(true);
+    expect(reactSource.startsWith('"use client";')).toBe(true);
+    expect(coreSource.includes("use client")).toBe(false);
+    expect(coreSource.includes("react")).toBe(false);
+  });
 });

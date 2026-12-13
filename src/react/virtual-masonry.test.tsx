@@ -1,5 +1,5 @@
-import { act, cleanup, render } from "@testing-library/react";
-import { createRef, useRef } from "react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { StrictMode, createRef, useRef, useState } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -441,5 +441,355 @@ describe("<VirtualMasonry />", () => {
     });
 
     expect(renderCounts.get("m-4")).toBe(1);
+  });
+
+  it("does not infinite-loop when inline onLayoutChange updates parent state or inline getItemHeight changes identity", () => {
+    const items: CardItem[] = [
+      { id: "a", height: 100 },
+      { id: "b", height: 150 },
+      { id: "c", height: 120 },
+    ];
+    let notifyCount = 0;
+
+    const Parent = () => {
+      const [summary, setSummary] = useState<{ height: number } | null>(null);
+      return (
+        <div>
+          <span data-testid="summary">{summary?.height ?? 0}</span>
+          <VirtualMasonry
+            items={items}
+            columns={2}
+            gap={10}
+            initialWidth={410}
+            getItemKey={(item) => item.id}
+            getItemHeight={(item) => item.height}
+            renderItem={(item) => <div>{item.id}</div>}
+            onLayoutChange={(layout) => {
+              notifyCount += 1;
+              setSummary({ height: layout.height });
+            }}
+          />
+        </div>
+      );
+    };
+
+    const { getByTestId } = render(<Parent />);
+    expect(getByTestId("summary").textContent).toBe("230");
+    // Fires once on initial layout and settles without looping
+    expect(notifyCount).toBe(1);
+  });
+
+  it("preserves React 19 callback-ref cleanup functions, legacy refs, object refs, replacement, unmount, and StrictMode", () => {
+    const items = [{ id: "1", height: 100 }];
+
+    // 1. Callback ref with cleanup function + ref replacement + unmount
+    const cleanup1 = vi.fn();
+    const cleanup2 = vi.fn();
+    const ref1 = vi.fn((_node: HTMLDivElement | null) => cleanup1);
+    const ref2 = vi.fn((_node: HTMLDivElement | null) => cleanup2);
+
+    const { rerender, unmount } = render(
+      <VirtualMasonry
+        ref={ref1}
+        items={items}
+        columns={1}
+        initialWidth={200}
+        getItemHeight={(i) => i.height}
+        renderItem={(i) => <div>{i.id}</div>}
+      />
+    );
+    expect(ref1).toHaveBeenCalledTimes(1);
+    expect(ref1.mock.calls[0]?.[0]).toBeInstanceOf(HTMLDivElement);
+    expect(cleanup1).not.toHaveBeenCalled();
+
+    // Replace callback ref -> cleanup1 invoked, ref1(null) NOT called, ref2 attached
+    rerender(
+      <VirtualMasonry
+        ref={ref2}
+        items={items}
+        columns={1}
+        initialWidth={200}
+        getItemHeight={(i) => i.height}
+        renderItem={(i) => <div>{i.id}</div>}
+      />
+    );
+    expect(cleanup1).toHaveBeenCalledTimes(1);
+    expect(ref1).toHaveBeenCalledTimes(1);
+    expect(ref2).toHaveBeenCalledTimes(1);
+
+    // Unmount -> cleanup2 invoked, ref2(null) NOT called
+    unmount();
+    expect(cleanup2).toHaveBeenCalledTimes(1);
+    expect(ref2).toHaveBeenCalledTimes(1);
+
+    // 2. Legacy callback ref without cleanup receives null on unmount
+    const legacyRef = vi.fn((_node: HTMLDivElement | null) => {});
+    const legacy = render(
+      <VirtualMasonry
+        ref={legacyRef}
+        items={items}
+        columns={1}
+        initialWidth={200}
+        getItemHeight={(i) => i.height}
+        renderItem={(i) => <div>{i.id}</div>}
+      />
+    );
+    expect(legacyRef).toHaveBeenLastCalledWith(expect.any(HTMLDivElement));
+    legacy.unmount();
+    expect(legacyRef).toHaveBeenLastCalledWith(null);
+
+    // 3. Object ref clears .current to null on unmount
+    const objRef = createRef<HTMLDivElement>();
+    const obj = render(
+      <VirtualMasonry
+        ref={objRef}
+        items={items}
+        columns={1}
+        initialWidth={200}
+        getItemHeight={(i) => i.height}
+        renderItem={(i) => <div>{i.id}</div>}
+      />
+    );
+    expect(objRef.current).toBeInstanceOf(HTMLDivElement);
+    obj.unmount();
+    expect(objRef.current).toBeNull();
+
+    // 4. React StrictMode mount -> cleanup -> remount invokes cleanup properly
+    const strictCleanups = vi.fn();
+    const strictMounts = vi.fn();
+    const strict = render(
+      <StrictMode>
+        <VirtualMasonry
+          ref={(node) => {
+            strictMounts(node);
+            return () => strictCleanups();
+          }}
+          items={items}
+          columns={1}
+          initialWidth={200}
+          getItemHeight={(i) => i.height}
+          renderItem={(i) => <div>{i.id}</div>}
+        />
+      </StrictMode>
+    );
+    expect(strictMounts).toHaveBeenCalledTimes(2);
+    expect(strictCleanups).toHaveBeenCalledTimes(1);
+    strict.unmount();
+    expect(strictCleanups).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves tile DOM identity and React state when responsive column changes move a tile to a different column", () => {
+    const items: CardItem[] = [
+      { id: "a", height: 100 },
+      { id: "b", height: 100 },
+      { id: "c", height: 100 }, // moves from col 0 (2-col) to col 2 (3-col)!
+      { id: "d", height: 100 },
+    ];
+
+    const StatefulCard = ({ id }: { id: string }) => {
+      const [count, setCount] = useState(0);
+      return (
+        <button
+          type="button"
+          data-testid={`counter-${id}`}
+          onClick={() => setCount((n) => n + 1)}
+        >
+          {`${id}:${count}`}
+        </button>
+      );
+    };
+
+    const { container, getByTestId } = render(
+      <VirtualMasonry
+        items={items}
+        minColumnWidth={200}
+        gap={10}
+        initialWidth={410}
+        getItemKey={(item) => item.id}
+        getItemHeight={(item) => item.height}
+        renderItem={(item) => <StatefulCard id={item.id} />}
+      />
+    );
+
+    const grid = container.querySelector<HTMLDivElement>("[data-masonry-grid]")!;
+    expect(grid.dataset.masonryColumns).toBe("2");
+
+    const btnCBefore = getByTestId("counter-c");
+    const tileCBefore = btnCBefore.closest<HTMLDivElement>("[data-masonry-tile]")!;
+    expect(tileCBefore.dataset.masonryColumn).toBe("0");
+
+    fireEvent.click(btnCBefore);
+    expect(btnCBefore.textContent).toBe("c:1");
+
+    // Widen container to 620px -> 3 columns, so card 'c' moves to column 2
+    act(() => {
+      for (const cb of roCallbacks) {
+        cb(
+          [
+            {
+              contentRect: { width: 620, height: 400 },
+              target: grid,
+            } as unknown as ResizeObserverEntry,
+          ],
+          {} as ResizeObserver
+        );
+      }
+    });
+
+    expect(grid.dataset.masonryColumns).toBe("3");
+    const btnCAfter = getByTestId("counter-c");
+    const tileCAfter = btnCAfter.closest<HTMLDivElement>("[data-masonry-tile]")!;
+    expect(tileCAfter.dataset.masonryColumn).toBe("2");
+    // Same DOM element and preserved React state!
+    expect(btnCAfter).toBe(btnCBefore);
+    expect(btnCAfter.textContent).toBe("c:1");
+  });
+
+  it("incrementally measures only appended items and preserves MasonryTile memoization on page append", () => {
+    const page1: CardItem[] = Array.from({ length: 6 }, (_, i) => ({
+      id: `p-${i}`,
+      height: 100,
+    }));
+    const page2: CardItem[] = [
+      ...page1,
+      { id: "p-6", height: 120 },
+      { id: "p-7", height: 140 },
+    ];
+
+    const getItemKey = (item: CardItem) => item.id;
+    const getItemHeight = vi.fn((item: CardItem) => item.height);
+    const renderCounts = new Map<string, number>();
+    const renderItem = (item: CardItem) => {
+      renderCounts.set(item.id, (renderCounts.get(item.id) ?? 0) + 1);
+      return <div data-pid={item.id}>{item.id}</div>;
+    };
+
+    const { rerender } = render(
+      <VirtualMasonry
+        items={page1}
+        columns={2}
+        gap={8}
+        initialWidth={408}
+        getItemKey={getItemKey}
+        getItemHeight={getItemHeight}
+        renderItem={renderItem}
+      />
+    );
+
+    expect(getItemHeight).toHaveBeenCalledTimes(6);
+    expect(renderCounts.get("p-0")).toBe(1);
+    expect(renderCounts.get("p-5")).toBe(1);
+
+    getItemHeight.mockClear();
+
+    rerender(
+      <VirtualMasonry
+        items={page2}
+        columns={2}
+        gap={8}
+        initialWidth={408}
+        getItemKey={getItemKey}
+        getItemHeight={getItemHeight}
+        renderItem={renderItem}
+      />
+    );
+
+    // Only the 2 appended items were measured
+    expect(getItemHeight).toHaveBeenCalledTimes(2);
+    // Existing visible tiles kept their PlacedItem references and did NOT re-render
+    expect(renderCounts.get("p-0")).toBe(1);
+    expect(renderCounts.get("p-5")).toBe(1);
+    expect(renderCounts.get("p-6")).toBe(1);
+    expect(renderCounts.get("p-7")).toBe(1);
+  });
+
+  it("falls back to window resize listener when ResizeObserver is undefined and cleans up on unmount", () => {
+    globalThis.ResizeObserver = undefined as unknown as typeof ResizeObserver;
+
+    const addSpy = vi.spyOn(window, "addEventListener");
+    const removeSpy = vi.spyOn(window, "removeEventListener");
+
+    let currentWidth = 410;
+    const gridRef = createRef<HTMLDivElement>();
+    const items: CardItem[] = Array.from({ length: 6 }, (_, i) => ({
+      id: `r-${i}`,
+      height: 100,
+    }));
+
+    const { container, unmount } = render(
+      <VirtualMasonry
+        ref={(node) => {
+          gridRef.current = node;
+          if (node) {
+            node.getBoundingClientRect = () => makeRect(0, currentWidth, 500);
+          }
+        }}
+        items={items}
+        minColumnWidth={200}
+        gap={10}
+        initialWidth={410}
+        getItemKey={(i) => i.id}
+        getItemHeight={(i) => i.height}
+        renderItem={(i) => <div>{i.id}</div>}
+      />
+    );
+
+    const grid = container.querySelector<HTMLDivElement>("[data-masonry-grid]")!;
+    expect(grid.dataset.masonryColumns).toBe("2");
+
+    currentWidth = 830;
+    act(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(grid.dataset.masonryColumns).toBe("4");
+
+    const resizeAdds = addSpy.mock.calls.filter(([type]) => type === "resize").length;
+    unmount();
+    const resizeRemoves = removeSpy.mock.calls.filter(([type]) => type === "resize").length;
+    expect(resizeRemoves).toBeGreaterThanOrEqual(resizeAdds);
+  });
+
+  it("keeps a focused tile mounted when scrolling moves it outside the viewport range", () => {
+    const items: CardItem[] = Array.from({ length: 100 }, (_, i) => ({
+      id: `f-${i}`,
+      height: 200,
+    }));
+    const gridRef = createRef<HTMLDivElement>();
+
+    const { container } = render(
+      <VirtualMasonry
+        ref={gridRef}
+        items={items}
+        columns={2}
+        gap={10}
+        initialWidth={500}
+        overscan={0}
+        getItemKey={(i) => i.id}
+        getItemHeight={(i) => i.height}
+        renderItem={(i) => (
+          <button type="button" data-focus-item={i.id}>
+            {i.id}
+          </button>
+        )}
+      />
+    );
+
+    const firstBtn = container.querySelector<HTMLButtonElement>('[data-focus-item="f-0"]')!;
+    fireEvent.focus(firstBtn);
+
+    // Scroll far down where f-0 is no longer in viewport
+    gridRef.current!.getBoundingClientRect = () => makeRect(-10500, 500, 21000);
+    act(() => {
+      window.dispatchEvent(new Event("scroll"));
+      flushRaf();
+    });
+
+    // f-0 stays mounted because it has focus, while f-1 (unfocused) unmounted
+    expect(container.querySelector('[data-focus-item="f-0"]')).not.toBeNull();
+    expect(container.querySelector('[data-focus-item="f-1"]')).toBeNull();
+
+    // Once focus leaves the grid, f-0 unmounts
+    fireEvent.blur(firstBtn);
+    expect(container.querySelector('[data-focus-item="f-0"]')).toBeNull();
   });
 });

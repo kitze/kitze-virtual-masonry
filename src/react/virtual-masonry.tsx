@@ -1,7 +1,16 @@
 "use client";
 
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
-import type { AriaRole, CSSProperties, HTMLAttributes, ReactElement, ReactNode, Ref, RefObject } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type {
+  AriaRole,
+  CSSProperties,
+  FocusEvent,
+  HTMLAttributes,
+  ReactElement,
+  ReactNode,
+  Ref,
+  RefObject,
+} from "react";
 
 import {
   DEFAULT_GAP,
@@ -14,12 +23,17 @@ import {
   interleaveSlots,
 } from "../core";
 import type {
+  InjectedSlotResult,
   InterleaveSlotContext,
   MasonryEntry,
   MasonryLayout,
   PlacedItem,
 } from "../core";
-import { DEFAULT_OVERSCAN, useWindowRange } from "./use-window-range";
+import {
+  DEFAULT_OVERSCAN,
+  useIsomorphicLayoutEffect,
+  useWindowRange,
+} from "./use-window-range";
 import type { WindowRange } from "./use-window-range";
 
 export interface VirtualMasonryRenderItemContext {
@@ -130,9 +144,7 @@ export interface VirtualMasonryProps<T, S = never> {
   /** Append remaining unused `slots` at the end for short item lists (default: `false`). */
   appendRemainingSlots?: boolean;
   /** Dynamic slot injection callback invoked after each content item. */
-  injectSlot?: (
-    context: InterleaveSlotContext
-  ) => S | readonly S[] | null | undefined;
+  injectSlot?: (context: InterleaveSlotContext) => InjectedSlotResult<S>;
   /** Render function for interleaved slots. */
   renderSlot?: (
     slot: S,
@@ -215,6 +227,8 @@ const MasonryTileInner = <T, S>({
       data-masonry-tile=""
       data-masonry-kind={entry.kind}
       data-masonry-column={placed.column}
+      data-masonry-index={placed.index}
+      data-masonry-key={`${entry.kind}:${entry.key}`}
       style={{
         position: "absolute",
         top: placed.top,
@@ -239,6 +253,73 @@ const assignRef = <T,>(ref: Ref<T> | undefined, value: T | null): void => {
   } else {
     (ref as { current: T | null }).current = value;
   }
+};
+
+const isSameMasonryEntry = <T, S>(
+  a: MasonryEntry<T, S>,
+  b: MasonryEntry<T, S>
+): boolean => {
+  if (a === b) {
+    return true;
+  }
+  if (a.kind !== b.kind || a.key !== b.key) {
+    return false;
+  }
+  if (a.kind === "item" && b.kind === "item") {
+    return Object.is(a.item, b.item) && a.itemIndex === b.itemIndex;
+  }
+  if (a.kind === "slot" && b.kind === "slot") {
+    return Object.is(a.slot, b.slot) && a.slotIndex === b.slotIndex;
+  }
+  return false;
+};
+
+const isSameLayout = <T, S>(
+  a: MasonryLayout<MasonryEntry<T, S>> | null,
+  b: MasonryLayout<MasonryEntry<T, S>>
+): boolean => {
+  if (a === b) {
+    return true;
+  }
+  if (!a) {
+    return false;
+  }
+  if (
+    a.columnCount !== b.columnCount ||
+    a.columnWidth !== b.columnWidth ||
+    a.gap !== b.gap ||
+    a.height !== b.height ||
+    a.itemCount !== b.itemCount ||
+    a.columns.length !== b.columns.length
+  ) {
+    return false;
+  }
+  for (let c = 0; c < a.columns.length; c += 1) {
+    if (a.columnHeights[c] !== b.columnHeights[c]) {
+      return false;
+    }
+    const colA = a.columns[c]!;
+    const colB = b.columns[c]!;
+    if (colA.length !== colB.length) {
+      return false;
+    }
+    for (let i = 0; i < colA.length; i += 1) {
+      const pa = colA[i]!;
+      const pb = colB[i]!;
+      if (
+        pa.index !== pb.index ||
+        pa.column !== pb.column ||
+        pa.top !== pb.top ||
+        pa.left !== pb.left ||
+        pa.width !== pb.width ||
+        pa.height !== pb.height ||
+        !isSameMasonryEntry(pa.item, pb.item)
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
 };
 
 /**
@@ -291,11 +372,28 @@ export function VirtualMasonry<T, S = never>({
     null
   );
   const [measuredWidth, setMeasuredWidth] = useState<number | null>(null);
+  const [focusedTileKey, setFocusedTileKey] = useState<string | null>(null);
 
   const setContainerRef = useCallback(
     (node: HTMLDivElement | null) => {
       setContainerNode(node);
-      assignRef(ref, node);
+
+      if (!node) {
+        assignRef(ref, null);
+        return;
+      }
+
+      const cleanup =
+        typeof ref === "function" ? ref(node) : assignRef(ref, node);
+
+      return () => {
+        setContainerNode(null);
+        if (typeof cleanup === "function") {
+          cleanup();
+        } else {
+          assignRef(ref, null);
+        }
+      };
     },
     [ref]
   );
@@ -314,7 +412,13 @@ export function VirtualMasonry<T, S = never>({
     updateWidth(containerNode.getBoundingClientRect().width);
 
     if (typeof ResizeObserver === "undefined") {
-      return;
+      const handleResize = () => {
+        updateWidth(containerNode.getBoundingClientRect().width);
+      };
+      window.addEventListener("resize", handleResize);
+      return () => {
+        window.removeEventListener("resize", handleResize);
+      };
     }
 
     const observer = new ResizeObserver((entries) => {
@@ -367,32 +471,75 @@ export function VirtualMasonry<T, S = never>({
     gap,
   ]);
 
-  const entries = useMemo(
-    () =>
-      interleaveSlots<T, S>(items, {
-        slots,
-        every: slotEvery,
-        startAfter: slotStartAfter,
-        columnCount: metrics.columnCount,
-        repeat: repeatSlots,
-        appendRemaining: appendRemainingSlots,
-        dedupe: dedupeItems,
-        getItemKey,
-        getSlotKey,
-        injectSlot,
-      }),
-    [
-      items,
+  const committedEntriesRef = useRef<readonly MasonryEntry<T, S>[] | null>(
+    null
+  );
+  const committedLayoutRef = useRef<MasonryLayout<MasonryEntry<T, S>> | null>(
+    null
+  );
+
+  const entries = useMemo(() => {
+    const rawEntries = interleaveSlots<T, S>(items, {
       slots,
-      slotEvery,
-      slotStartAfter,
-      metrics.columnCount,
-      repeatSlots,
-      appendRemainingSlots,
-      dedupeItems,
+      every: slotEvery,
+      startAfter: slotStartAfter,
+      columnCount: metrics.columnCount,
+      repeat: repeatSlots,
+      appendRemaining: appendRemainingSlots,
+      dedupe: dedupeItems,
       getItemKey,
       getSlotKey,
       injectSlot,
+    });
+
+    const previousEntries = committedEntriesRef.current;
+    if (!previousEntries || previousEntries.length === 0) {
+      return rawEntries;
+    }
+
+    let prefixMatches = 0;
+    const minLen = Math.min(previousEntries.length, rawEntries.length);
+    while (
+      prefixMatches < minLen &&
+      isSameMasonryEntry(
+        previousEntries[prefixMatches]!,
+        rawEntries[prefixMatches]!
+      )
+    ) {
+      rawEntries[prefixMatches] = previousEntries[prefixMatches]!;
+      prefixMatches += 1;
+    }
+
+    if (
+      prefixMatches === previousEntries.length &&
+      rawEntries.length === previousEntries.length
+    ) {
+      return previousEntries;
+    }
+
+    return rawEntries;
+  }, [
+    items,
+    slots,
+    slotEvery,
+    slotStartAfter,
+    metrics.columnCount,
+    repeatSlots,
+    appendRemainingSlots,
+    dedupeItems,
+    getItemKey,
+    getSlotKey,
+    injectSlot,
+  ]);
+
+  const measurementKey = useMemo(
+    () => ({}),
+    [
+      getItemHeight,
+      getItemAspectRatio,
+      itemExtraHeight,
+      getSlotHeight,
+      getSlotAspectRatio,
     ]
   );
 
@@ -402,6 +549,8 @@ export function VirtualMasonry<T, S = never>({
         columnCount: metrics.columnCount,
         columnWidth: metrics.columnWidth,
         gap: metrics.gap,
+        previous: committedLayoutRef.current ?? undefined,
+        measurementKey,
         getItemHeight: (entry, columnWidth) => {
           if (entry.kind === "item") {
             if (getItemHeight) {
@@ -427,6 +576,7 @@ export function VirtualMasonry<T, S = never>({
       metrics.columnCount,
       metrics.columnWidth,
       metrics.gap,
+      measurementKey,
       getItemHeight,
       getItemAspectRatio,
       itemExtraHeight,
@@ -435,9 +585,30 @@ export function VirtualMasonry<T, S = never>({
     ]
   );
 
+  useIsomorphicLayoutEffect(() => {
+    committedEntriesRef.current = entries;
+    committedLayoutRef.current = layout;
+  }, [entries, layout]);
+
+  const onLayoutChangeRef = useRef(onLayoutChange);
+  const lastNotifiedLayoutRef = useRef<MasonryLayout<
+    MasonryEntry<T, S>
+  > | null>(null);
+
+  useIsomorphicLayoutEffect(() => {
+    onLayoutChangeRef.current = onLayoutChange;
+  }, [onLayoutChange]);
+
   useEffect(() => {
-    onLayoutChange?.(layout);
-  }, [layout, onLayoutChange]);
+    if (!onLayoutChangeRef.current) {
+      return;
+    }
+    if (isSameLayout(lastNotifiedLayoutRef.current, layout)) {
+      return;
+    }
+    lastNotifiedLayoutRef.current = layout;
+    onLayoutChangeRef.current(layout);
+  }, [layout]);
 
   const range = useWindowRange(containerNode, {
     overscan,
@@ -446,9 +617,52 @@ export function VirtualMasonry<T, S = never>({
     initialRange,
   });
 
-  const visibleColumns = useMemo(
-    () => getVisibleColumns(layout, range.start, range.end),
-    [layout, range.start, range.end]
+  const visibleTiles = useMemo(() => {
+    const visible = getVisibleColumns(layout, range.start, range.end).flat();
+    if (focusedTileKey !== null) {
+      const alreadyVisible = visible.some(
+        (placed) => `${placed.item.kind}:${placed.item.key}` === focusedTileKey
+      );
+      if (!alreadyVisible) {
+        for (const column of layout.columns) {
+          const match = column.find(
+            (placed) =>
+              `${placed.item.kind}:${placed.item.key}` === focusedTileKey
+          );
+          if (match) {
+            visible.push(match);
+            break;
+          }
+        }
+      }
+    }
+    visible.sort((a, b) => a.index - b.index);
+    return visible;
+  }, [layout, range.start, range.end, focusedTileKey]);
+
+  const handleFocusCapture = useCallback(
+    (event: FocusEvent<HTMLDivElement>) => {
+      containerProps?.onFocusCapture?.(event);
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      const tile = target?.closest<HTMLElement>("[data-masonry-tile]") ?? null;
+      if (tile && event.currentTarget.contains(tile)) {
+        const key = tile.dataset.masonryKey ?? null;
+        setFocusedTileKey((previous) => (previous === key ? previous : key));
+      }
+    },
+    [containerProps]
+  );
+
+  const handleBlurCapture = useCallback(
+    (event: FocusEvent<HTMLDivElement>) => {
+      containerProps?.onBlurCapture?.(event);
+      const nextTarget =
+        event.relatedTarget instanceof Node ? event.relatedTarget : null;
+      if (!nextTarget || !event.currentTarget.contains(nextTarget)) {
+        setFocusedTileKey((previous) => (previous === null ? previous : null));
+      }
+    },
+    [containerProps]
   );
 
   return (
@@ -460,23 +674,23 @@ export function VirtualMasonry<T, S = never>({
       aria-label={ariaLabel}
       data-masonry-grid=""
       data-masonry-columns={layout.columnCount}
+      onFocusCapture={handleFocusCapture}
+      onBlurCapture={handleBlurCapture}
       style={{
         ...style,
         position: style?.position ?? "relative",
         height: layout.height,
       }}
     >
-      {visibleColumns.map((column) =>
-        column.map((placed) => (
-          <MasonryTile
-            key={placed.item.key}
-            placed={placed}
-            renderItem={renderItem}
-            renderSlot={renderSlot}
-            tileClassName={tileClassName}
-          />
-        ))
-      )}
+      {visibleTiles.map((placed) => (
+        <MasonryTile
+          key={`${placed.item.kind}:${placed.item.key}`}
+          placed={placed}
+          renderItem={renderItem}
+          renderSlot={renderSlot}
+          tileClassName={tileClassName}
+        />
+      ))}
     </div>
   );
 }

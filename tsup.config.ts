@@ -10,7 +10,7 @@ export default defineConfig({
   dts: true,
   clean: true,
   sourcemap: true,
-  splitting: false,
+  splitting: true,
   target: "es2022",
   external: ["react", "react-dom", "react/jsx-runtime"],
 });

@@ -39,6 +39,8 @@ export interface MasonryLayout<T> {
   readonly gap: number;
   /** Total number of placed items across all columns. */
   readonly itemCount: number;
+  /** Optional cache key identifying the measurement configuration used for this layout. */
+  readonly measurementKey?: unknown;
 }
 
 export interface MasonryLayoutOptions<T> {
@@ -51,9 +53,10 @@ export interface MasonryLayoutOptions<T> {
   /** Returns the height in px for an item at `index` given `columnWidth`. */
   getItemHeight: (item: T, columnWidth: number, index: number) => number;
   /**
-   * Optional prior layout for O(delta) incremental appends.
-   * Reused automatically when `columnCount`, `columnWidth`, and `gap` match and
-   * the prefix of `items` matches `previous` according to `isSameItem`.
+   * Optional prior layout for incremental appends (`O(delta)` item measurements).
+   * Reused automatically when `columnCount`, `columnWidth`, `gap`, and
+   * `measurementKey` match and the prefix of `items` matches `previous`
+   * according to `isSameItem`.
    */
   previous?: MasonryLayout<T>;
   /**
@@ -61,7 +64,21 @@ export interface MasonryLayoutOptions<T> {
    * not changed (default: `Object.is`).
    */
   isSameItem?: (previousItem: T, nextItem: T) => boolean;
+  /**
+   * Optional cache key or revision for measurement rules (e.g., font scale,
+   * expanded-card state, or caption height). When provided, `previous` is only
+   * reused if `Object.is(previous.measurementKey, measurementKey)` is `true`.
+   */
+  measurementKey?: unknown;
 }
+
+const monotonicBottomColumns = new WeakSet<readonly VerticalSpan[]>();
+
+const markMonotonicColumns = <T>(columns: readonly (readonly PlacedItem<T>[])[]): void => {
+  for (const column of columns) {
+    monotonicBottomColumns.add(column);
+  }
+};
 
 const sanitizeSize = (value: number): number =>
   Number.isFinite(value) ? Math.max(0, value) : 0;
@@ -86,33 +103,42 @@ const findShortestColumn = (
   return { columnIndex: bestIndex, top: bestTop };
 };
 
-const canReusePrefix = <T>(
+const checkPrefixReuse = <T>(
   previous: MasonryLayout<T>,
   items: readonly T[],
   columnCount: number,
   columnWidth: number,
   gap: number,
+  measurementKey: unknown,
   isSameItem: (a: T, b: T) => boolean
-): boolean => {
+): { reusable: boolean; allIdentical: boolean } => {
   if (
     previous.columnCount !== columnCount ||
     previous.columnWidth !== columnWidth ||
     previous.gap !== gap ||
+    !Object.is(previous.measurementKey, measurementKey) ||
     items.length < previous.itemCount
   ) {
-    return false;
+    return { reusable: false, allIdentical: false };
   }
 
+  let allIdentical = true;
   for (const column of previous.columns) {
     for (const placed of column) {
-      const candidate = items[placed.index];
-      if (candidate === undefined || !isSameItem(placed.item, candidate)) {
-        return false;
+      if (placed.index < 0 || placed.index >= items.length) {
+        return { reusable: false, allIdentical: false };
+      }
+      const candidate = items[placed.index] as T;
+      if (!isSameItem(placed.item, candidate)) {
+        return { reusable: false, allIdentical: false };
+      }
+      if (allIdentical && !Object.is(placed.item, candidate)) {
+        allIdentical = false;
       }
     }
   }
 
-  return true;
+  return { reusable: true, allIdentical };
 };
 
 const placeRange = <T>(
@@ -164,39 +190,59 @@ export const computeMasonryLayout = <T>(
   const gap =
     options.gap !== undefined ? sanitizeSize(options.gap) : DEFAULT_GAP;
   const isSameItem = options.isSameItem ?? Object.is;
+  const measurementKey = options.measurementKey;
 
   const previous = options.previous;
-  if (
-    previous &&
-    canReusePrefix(previous, items, columnCount, columnWidth, gap, isSameItem)
-  ) {
-    if (items.length === previous.itemCount) {
-      return previous;
-    }
-
-    const columns = previous.columns.map((column) => [...column]);
-    const columnHeights = [...previous.columnHeights];
-    placeRange(
+  if (previous) {
+    const reuse = checkPrefixReuse(
+      previous,
       items,
-      previous.itemCount,
-      0,
-      columns,
-      columnHeights,
-      columnWidth,
-      gap,
-      options.getItemHeight
-    );
-
-    const height = columnHeights.reduce((max, h) => (h > max ? h : max), 0);
-    return {
-      columns,
-      columnHeights,
-      height,
       columnCount,
       columnWidth,
       gap,
-      itemCount: items.length,
-    };
+      measurementKey,
+      isSameItem
+    );
+    if (reuse.reusable) {
+      if (items.length === previous.itemCount && reuse.allIdentical) {
+        return previous;
+      }
+
+      const columns = previous.columns.map((column) =>
+        reuse.allIdentical
+          ? [...column]
+          : column.map((placed) => {
+              const item = items[placed.index] as T;
+              return Object.is(item, placed.item) ? placed : { ...placed, item };
+            })
+      );
+      const columnHeights = [...previous.columnHeights];
+      if (items.length > previous.itemCount) {
+        placeRange(
+          items,
+          previous.itemCount,
+          0,
+          columns,
+          columnHeights,
+          columnWidth,
+          gap,
+          options.getItemHeight
+        );
+      }
+
+      markMonotonicColumns(columns);
+      const height = columnHeights.reduce((max, h) => (h > max ? h : max), 0);
+      return {
+        columns,
+        columnHeights,
+        height,
+        columnCount,
+        columnWidth,
+        gap,
+        itemCount: items.length,
+        ...(measurementKey !== undefined ? { measurementKey } : {}),
+      };
+    }
   }
 
   const columns: PlacedItem<T>[][] = Array.from(
@@ -216,6 +262,7 @@ export const computeMasonryLayout = <T>(
     options.getItemHeight
   );
 
+  markMonotonicColumns(columns);
   const height = columnHeights.reduce((max, h) => (h > max ? h : max), 0);
   return {
     columns,
@@ -225,12 +272,13 @@ export const computeMasonryLayout = <T>(
     columnWidth,
     gap,
     itemCount: items.length,
+    ...(measurementKey !== undefined ? { measurementKey } : {}),
   };
 };
 
 /**
  * Incrementally appends `newItems` onto an existing `MasonryLayout` without
- * mutating `previous` or recomputing earlier items.
+ * mutating `previous` or re-measuring earlier items (`O(delta)` measurements).
  */
 export const appendMasonryLayout = <T>(
   previous: MasonryLayout<T>,
@@ -255,6 +303,7 @@ export const appendMasonryLayout = <T>(
     getItemHeight
   );
 
+  markMonotonicColumns(columns);
   const height = columnHeights.reduce((max, h) => (h > max ? h : max), 0);
   return {
     columns,
@@ -264,15 +313,20 @@ export const appendMasonryLayout = <T>(
     columnWidth: previous.columnWidth,
     gap: previous.gap,
     itemCount: previous.itemCount + newItems.length,
+    ...(previous.measurementKey !== undefined
+      ? { measurementKey: previous.measurementKey }
+      : {}),
   };
 };
 
 /**
- * Returns all placed items in a single sorted column whose closed vertical
- * interval `[top, top + height]` intersects `[start, end]`.
+ * Returns all spans whose closed vertical interval `[top, top + height]`
+ * intersects `[start, end]`.
  *
- * Uses `O(log n)` binary search to locate the first intersecting item, then
- * scans only the visible window `O(k)`.
+ * Uses `O(log n + k)` binary search for columns produced by
+ * `computeMasonryLayout` / `appendMasonryLayout` (which are guaranteed to be
+ * non-overlapping and sorted ascending), and falls back to an exact linear scan
+ * for arbitrary caller-supplied span arrays that may overlap.
  */
 export const visibleSlice = <T extends VerticalSpan>(
   placed: readonly T[],
@@ -283,25 +337,36 @@ export const visibleSlice = <T extends VerticalSpan>(
     return [];
   }
 
-  let low = 0;
-  let high = placed.length;
-  while (low < high) {
-    const mid = (low + high) >>> 1;
-    const entry = placed[mid]!;
-    if (entry.top + entry.height < start) {
-      low = mid + 1;
-    } else {
-      high = mid;
+  if (monotonicBottomColumns.has(placed)) {
+    let low = 0;
+    let high = placed.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      const entry = placed[mid]!;
+      if (entry.top + entry.height < start) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
     }
+
+    const result: T[] = [];
+    for (let index = low; index < placed.length; index += 1) {
+      const entry = placed[index]!;
+      if (entry.top > end) {
+        break;
+      }
+      result.push(entry);
+    }
+    return result;
   }
 
   const result: T[] = [];
-  for (let index = low; index < placed.length; index += 1) {
+  for (let index = 0; index < placed.length; index += 1) {
     const entry = placed[index]!;
-    if (entry.top > end) {
-      break;
+    if (entry.top + entry.height >= start && entry.top <= end) {
+      result.push(entry);
     }
-    result.push(entry);
   }
   return result;
 };
